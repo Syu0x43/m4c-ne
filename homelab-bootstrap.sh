@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DATA_ROOT="/mnt/hdd-data"          # Root for data dir
+DATA_ROOT="/mnt/pve/hdd-Data"          # Root for data dir
 STACKS_DIR="/opt/homelab-stacks"   # docker-compose.yml files
 TZ_REGION="America/Mexico_City"
 
