@@ -4,11 +4,16 @@
 # ==============================================================================
 set -euo pipefail
 
-VERSION="2.0"
+VERSION="2.1"
 DATA_ROOT="${DATA_ROOT:-/mnt/pve/hdd-Data}"      # Root for data dir
 STACKS_DIR="${STACKS_DIR:-/opt/homelab-stacks}"  # docker-compose.yml files
 TZ_REGION="${TZ_REGION:-America/Mexico_City}"
 MC_MEMORY="${MC_MEMORY:-3G}"                     # Minecraft heap size
+LOCAL_ROOT="${LOCAL_ROOT:-/opt/homelab-data}"    # app data fallback when the HDD is unavailable
+
+HDD_OK=0       # 1 when DATA_ROOT is mounted and writable
+HDD_MSG=""     # why the HDD is unavailable
+APP_ROOT=""    # where app config/data lives (HDD apps dir, or the local fallback)
 
 HOST_IP="localhost"
 SELECTED=()
@@ -32,8 +37,46 @@ require_tty() {
   if [[ ! -t 0 || ! -t 1 ]]; then die "This installer needs an interactive terminal."; fi
 }
 
-check_mount() {
-  mountpoint -q "$DATA_ROOT" || die "$DATA_ROOT is not mounted (or set DATA_ROOT=/your/path)."
+detect_hdd() {
+  local probe="$DATA_ROOT/.m4c-write-test"
+  if ! mountpoint -q "$DATA_ROOT" 2>/dev/null; then
+    HDD_MSG="$DATA_ROOT is not mounted (or set DATA_ROOT=/your/path)."
+  elif ! { touch "$probe" 2>/dev/null && rm -f "$probe"; }; then
+    HDD_MSG="$DATA_ROOT is mounted but not writable (check permissions / unprivileged CT mapping)."
+  else
+    HDD_OK=1
+  fi
+  if (( HDD_OK == 1 )); then APP_ROOT="$DATA_ROOT/apps"; else APP_ROOT="$LOCAL_ROOT/apps"; fi
+}
+
+# Services that keep media/content on the HDD and cannot run without it
+HDD_SERVICES=" jellyfin navidrome kiwix kavita pinchflat minecraft "
+needs_hdd() { [[ "$HDD_SERVICES" == *" $1 "* ]]; }
+blocked()   { (( HDD_OK == 0 )) && needs_hdd "$1"; }
+
+resolve_dir() {  # relative data dir -> absolute path
+  case "$1" in
+    apps/*) echo "$APP_ROOT/${1#apps/}" ;;
+    *)      echo "$DATA_ROOT/$1" ;;
+  esac
+}
+
+sysinfo_cpu() {
+  local model threads
+  model="$(awk -F: '/model name/ {print $2; exit}' /proc/cpuinfo 2>/dev/null | sed -E 's/\((R|TM)\)//g; s/ CPU//; s/ +/ /g; s/^ //')"
+  threads="$(nproc 2>/dev/null || echo '?')"
+  echo "${model:-unknown CPU} · ${threads} vCPU"
+}
+
+sysinfo_ram() {
+  local total avail
+  total="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)"
+  avail="$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)"
+  echo "$(fmt_ram $(( total - avail ))) used / $(fmt_ram "$total")"
+}
+
+sysinfo_disk() {  # $1 = path
+  df -h --output=avail,size "$1" 2>/dev/null | awk 'NR==2 {print $1 " free / " $2}'
 }
 
 cleanup() { printf '\033[?25h'; }
@@ -120,17 +163,42 @@ term_size() {  # sets ROWS COLS
 
 draw_header() {  # $1 = full | small
   if [[ "$1" == "full" ]]; then
+    local art=(
+      " ██    ██    ██"
+      "  ██   ██   ██ "
+      "   ██  ██  ██  "
+      "    ████████   "
+      "   ██  ██  ██  "
+      "  ██   ██   ██ "
+      " ██    ██    ██"
+      "               "
+    )
+    local hdd_line txt i
+    if (( HDD_OK == 1 )); then
+      hdd_line="${C_DIM}data: ${DATA_ROOT}  $(sysinfo_disk "$DATA_ROOT")${C_RESET}"
+    else
+      hdd_line="${C_RED}data: HDD NOT AVAILABLE${C_RESET}${C_DIM} (${DATA_ROOT})${C_RESET}"
+    fi
+    local txt_lines=(
+      "${C_BOLD}m4c-ne${C_RESET}"
+      "${C_DIM}──────────────────────────────────────${C_RESET}"
+      "${C_BOLD}helper${C_RESET} · setup wizard ${C_DIM}v${VERSION}${C_RESET}"
+      "${C_DIM}host: $(hostname)${C_RESET}"
+      "${C_DIM}cpu : $(sysinfo_cpu)${C_RESET}"
+      "${C_DIM}ram : $(sysinfo_ram)${C_RESET}"
+      "${C_DIM}disk: /  $(sysinfo_disk /)${C_RESET}"
+      "$hdd_line"
+    )
     out ""
-    out "${C_CYAN} ██    ██    ██${C_RESET}"
-    out "${C_CYAN}  ██   ██   ██ ${C_RESET}   ${C_BOLD}m4c-ne${C_RESET}"
-    out "${C_CYAN}   ██  ██  ██  ${C_RESET}   ${C_DIM}──────────────────────────${C_RESET}"
-    out "${C_CYAN}    ████████   ${C_RESET}   ${C_BOLD}helper${C_RESET} · setup wizard ${C_DIM}v${VERSION}${C_RESET}"
-    out "${C_CYAN}   ██  ██  ██  ${C_RESET}   ${C_DIM}host: $(hostname)${C_RESET}"
-    out "${C_CYAN}  ██   ██   ██ ${C_RESET}   ${C_DIM}data: ${DATA_ROOT}${C_RESET}"
-    out "${C_CYAN} ██    ██    ██${C_RESET}"
+    for ((i = 0; i < ${#art[@]}; i++)); do
+      txt="${txt_lines[i]}"
+      out "${C_CYAN}${art[i]}${C_RESET}   ${txt}"
+    done
     out ""
   else
-    out "${C_CYAN}${C_BOLD} Ж m4c-ne helper${C_RESET} ${C_DIM}v${VERSION} | ${DATA_ROOT}${C_RESET}"
+    local badge="HDD ok"
+    if (( HDD_OK == 0 )); then badge="HDD unavailable"; fi
+    out "${C_CYAN}${C_BOLD} Ж m4c-ne helper${C_RESET} ${C_DIM}v${VERSION} | ${badge}${C_RESET}"
     out ""
   fi
 }
@@ -281,18 +349,26 @@ service_label() {
 
 build_category_list() {
   ITEM_TYPE=(); ITEM_LABEL=(); ITEM_KEY=(); ITEM_SEL=()
-  local cat id names ram count
+  local cat id names ram count total
   for cat in "${CATEGORIES[@]}"; do
-    names=""; ram=0; count=0
+    names=""; ram=0; count=0; total=0
     for id in "${SERVICE_IDS[@]}"; do
       if [[ "${S_CAT[$id]}" == "$cat" ]]; then
+        total=$(( total + 1 ))
+        if blocked "$id"; then continue; fi
         names+="${names:+, }${S_NAME[$id]}"
         ram=$(( ram + S_RAM[$id] ))
         count=$(( count + 1 ))
       fi
     done
-    ITEM_TYPE+=("I")
-    ITEM_LABEL+=("$(printf '%-11s %2d svc  ~%-8s %s' "$cat" "$count" "$(fmt_ram "$ram")" "$names")")
+    if (( count == 0 )); then
+      ITEM_TYPE+=("D")
+      ITEM_LABEL+=("$(printf '%-11s %2d svc  needs the HDD (unavailable)' "$cat" "$total")")
+    else
+      ITEM_TYPE+=("I")
+      if (( count < total )); then names+="  (+$(( total - count )) need the HDD)"; fi
+      ITEM_LABEL+=("$(printf '%-11s %2d svc  ~%-8s %s' "$cat" "$count" "$(fmt_ram "$ram")" "$names")")
+    fi
     ITEM_KEY+=("$cat")
     ITEM_SEL+=(0)
   done
@@ -307,7 +383,11 @@ build_service_list() {
     ITEM_TYPE+=("H"); ITEM_LABEL+=("$cat"); ITEM_KEY+=(""); ITEM_SEL+=(0)
     for id in "${SERVICE_IDS[@]}"; do
       if [[ "${S_CAT[$id]}" == "$cat" ]]; then
-        ITEM_TYPE+=("I"); ITEM_LABEL+=("$(service_label "$id")"); ITEM_KEY+=("$id"); ITEM_SEL+=("$presel")
+        if blocked "$id"; then
+          ITEM_TYPE+=("D"); ITEM_LABEL+=("$(printf '%-20s needs the HDD (unavailable)' "${S_NAME[$id]}")"); ITEM_KEY+=("$id"); ITEM_SEL+=(0)
+        else
+          ITEM_TYPE+=("I"); ITEM_LABEL+=("$(service_label "$id")"); ITEM_KEY+=("$id"); ITEM_SEL+=("$presel")
+        fi
       fi
     done
   done
@@ -381,6 +461,11 @@ confirm_install() {
   if ! command -v docker >/dev/null 2>&1; then
     out "  ${C_YELLOW}Docker is not installed and will be installed first.${C_RESET}"
   fi
+  if (( HDD_OK == 1 )); then
+    out "  ${C_DIM}App data: ${APP_ROOT}${C_RESET}"
+  else
+    out "  ${C_YELLOW}HDD unavailable: app data will be stored on the local disk in ${APP_ROOT}.${C_RESET}"
+  fi
   if is_selected minecraft; then
     out "  ${C_YELLOW}Minecraft: installing it means you accept the Minecraft EULA.${C_RESET}"
   fi
@@ -393,6 +478,24 @@ confirm_install() {
   read -rp " Proceed? [y/N] " ans || ans="n"
   printf '\033[?25l'
   [[ "$ans" == "y" || "$ans" == "Y" ]]
+}
+
+show_hdd_notice() {
+  if (( HDD_OK == 1 )); then return 0; fi
+  local id
+  BUF=$'\033[H'
+  draw_header small
+  out "${C_RED}[m4c-ne/error]${C_RESET} ${HDD_MSG}"
+  out ""
+  out "  The installer will still open, but these services are disabled (they need the HDD):"
+  for id in "${SERVICE_IDS[@]}"; do
+    if needs_hdd "$id"; then out "    - ${S_NAME[$id]}"; fi
+  done
+  out ""
+  out "  Everything else can be installed; its data will go to ${LOCAL_ROOT} on the local disk."
+  out "  Mount the disk and run the installer again to enable the rest."
+  printf '%s\033[J' "$BUF"
+  pause
 }
 
 # ------------------------------------------------------------------------------
@@ -462,18 +565,21 @@ ensure_docker() {
 }
 
 setup_folders() {
-  log "Creating folder structure in $DATA_ROOT and $STACKS_DIR..."
+  log "Creating folders (stacks: $STACKS_DIR, app data: $APP_ROOT)..."
   local id d
-  mkdir -p \
-    "$STACKS_DIR" \
-    "$DATA_ROOT/media/movies" "$DATA_ROOT/media/shows" \
-    "$DATA_ROOT/media/youtube" "$DATA_ROOT/media/music" \
-    "$DATA_ROOT/books" "$DATA_ROOT/kiwix" "$DATA_ROOT/backups"
-  chmod 775 "$DATA_ROOT/media" "$DATA_ROOT/books" "$DATA_ROOT/kiwix" "$DATA_ROOT/backups"
+  mkdir -p "$STACKS_DIR" "$APP_ROOT"
+
+  if (( HDD_OK == 1 )); then
+    mkdir -p \
+      "$DATA_ROOT/media/movies" "$DATA_ROOT/media/shows" \
+      "$DATA_ROOT/media/youtube" "$DATA_ROOT/media/music" \
+      "$DATA_ROOT/books" "$DATA_ROOT/kiwix" "$DATA_ROOT/backups"
+    chmod 775 "$DATA_ROOT/media" "$DATA_ROOT/books" "$DATA_ROOT/kiwix" "$DATA_ROOT/backups"
+  fi
 
   for id in "${SELECTED[@]}"; do
     for d in ${S_DIRS[$id]}; do
-      mkdir -p "$DATA_ROOT/$d"
+      mkdir -p "$(resolve_dir "$d")"
     done
   done
 }
@@ -520,7 +626,7 @@ pre_kiwix() {
 }
 
 pre_mosquitto() {
-  local conf="$DATA_ROOT/apps/mosquitto/config/mosquitto.conf"
+  local conf="$APP_ROOT/mosquitto/config/mosquitto.conf"
   if [[ ! -f "$conf" ]]; then
     cat > "$conf" <<'EOF'
 persistence true
@@ -530,7 +636,7 @@ listener 1883 0.0.0.0
 allow_anonymous true
 EOF
   fi
-  chown -R 1883:1883 "$DATA_ROOT/apps/mosquitto/data" "$DATA_ROOT/apps/mosquitto/log"
+  chown -R 1883:1883 "$APP_ROOT/mosquitto/data" "$APP_ROOT/mosquitto/log"
 }
 
 # ==============================================================================
@@ -547,8 +653,8 @@ services:
     ports:
       - "8096:8096"
     volumes:
-      - "$DATA_ROOT/apps/jellyfin/config:/config"
-      - "$DATA_ROOT/apps/jellyfin/cache:/cache"
+      - "$APP_ROOT/jellyfin/config:/config"
+      - "$APP_ROOT/jellyfin/cache:/cache"
       - "$DATA_ROOT/media:/media"
 EOF
 }
@@ -567,7 +673,7 @@ services:
       - "4533:4533"
     volumes:
       - "$DATA_ROOT/media/music:/music:ro"
-      - "$DATA_ROOT/apps/navidrome/data:/data"
+      - "$APP_ROOT/navidrome/data:/data"
 EOF
 }
 
@@ -597,7 +703,7 @@ services:
       - "5000:5000"
     volumes:
       - "$DATA_ROOT/books:/books"
-      - "$DATA_ROOT/apps/kavita/config:/kavita/config"
+      - "$APP_ROOT/kavita/config:/kavita/config"
 EOF
 }
 
@@ -612,7 +718,7 @@ services:
     ports:
       - "8945:8945"
     volumes:
-      - "$DATA_ROOT/apps/pinchflat/config:/config"
+      - "$APP_ROOT/pinchflat/config:/config"
       - "$DATA_ROOT/media/youtube:/downloads"
 EOF
 }
@@ -629,8 +735,8 @@ services:
       - "3000:3000/tcp"
       - "8081:80/tcp"
     volumes:
-      - "$DATA_ROOT/apps/adguard/work:/opt/adguardhome/work"
-      - "$DATA_ROOT/apps/adguard/conf:/opt/adguardhome/conf"
+      - "$APP_ROOT/adguard/work:/opt/adguardhome/work"
+      - "$APP_ROOT/adguard/conf:/opt/adguardhome/conf"
 EOF
 }
 
@@ -645,8 +751,8 @@ services:
       - '81:81'
       - '443:443'
     volumes:
-      - "$DATA_ROOT/apps/npm/data:/data"
-      - "$DATA_ROOT/apps/npm/letsencrypt:/etc/letsencrypt"
+      - "$APP_ROOT/npm/data:/data"
+      - "$APP_ROOT/npm/letsencrypt:/etc/letsencrypt"
 EOF
 }
 
@@ -662,7 +768,7 @@ services:
     ports:
       - "3001:3000"
     volumes:
-      - "$DATA_ROOT/apps/homepage/config:/app/config"
+      - "$APP_ROOT/homepage/config:/app/config"
 EOF
 }
 
@@ -678,7 +784,7 @@ services:
       - "5001:5001"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - "$DATA_ROOT/apps/dockge/data:/app/data"
+      - "$APP_ROOT/dockge/data:/app/data"
       - "$STACKS_DIR:$STACKS_DIR"
 EOF
 }
@@ -692,7 +798,7 @@ services:
     ports:
       - "3002:3001"
     volumes:
-      - "$DATA_ROOT/apps/uptimekuma/data:/app/data"
+      - "$APP_ROOT/uptimekuma/data:/app/data"
 EOF
 }
 
@@ -710,8 +816,8 @@ services:
     ports:
       - "8083:80"
     volumes:
-      - "$DATA_ROOT/apps/ntfy/cache:/var/cache/ntfy"
-      - "$DATA_ROOT/apps/ntfy/etc:/etc/ntfy"
+      - "$APP_ROOT/ntfy/cache:/var/cache/ntfy"
+      - "$APP_ROOT/ntfy/etc:/etc/ntfy"
 EOF
 }
 
@@ -726,7 +832,7 @@ services:
     ports:
       - "8222:80"
     volumes:
-      - "$DATA_ROOT/apps/vaultwarden/data:/data"
+      - "$APP_ROOT/vaultwarden/data:/data"
 EOF
 }
 
@@ -744,7 +850,7 @@ services:
       - "3003:3000"
       - "2222:22"
     volumes:
-      - "$DATA_ROOT/apps/gitea/data:/data"
+      - "$APP_ROOT/gitea/data:/data"
 EOF
 }
 
@@ -757,9 +863,9 @@ services:
     ports:
       - "1883:1883"
     volumes:
-      - "$DATA_ROOT/apps/mosquitto/config:/mosquitto/config"
-      - "$DATA_ROOT/apps/mosquitto/data:/mosquitto/data"
-      - "$DATA_ROOT/apps/mosquitto/log:/mosquitto/log"
+      - "$APP_ROOT/mosquitto/config:/mosquitto/config"
+      - "$APP_ROOT/mosquitto/data:/mosquitto/data"
+      - "$APP_ROOT/mosquitto/log:/mosquitto/log"
 EOF
 }
 
@@ -778,7 +884,7 @@ services:
     ports:
       - "25565:25565"
     volumes:
-      - "$DATA_ROOT/apps/minecraft/data:/data"
+      - "$APP_ROOT/minecraft/data:/data"
 EOF
 }
 
@@ -791,6 +897,11 @@ deploy_service() {
   dir="$STACKS_DIR/$id"
   file="$dir/docker-compose.yml"
   DEFER=0
+
+  if blocked "$id"; then
+    warn "${S_NAME[$id]} needs the HDD, which is unavailable. Skipped."
+    return 1
+  fi
 
   if declare -F "pre_$id" >/dev/null; then
     "pre_$id" || return 1
@@ -862,12 +973,13 @@ run_install() {
 main() {
   require_root
   require_tty
-  check_mount
+  detect_hdd
   HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
   HOST_IP="${HOST_IP:-localhost}"
 
   trap cleanup EXIT
   printf '\033[?25l'
+  show_hdd_notice
 
   local picked=0
   while (( picked == 0 )); do
