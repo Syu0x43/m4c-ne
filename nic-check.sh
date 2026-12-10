@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# m4c-ne nic-check - revisa si una tarjeta de red PCIe se detecta y tiene enlace
-# Ejecutar como root en el HOST Proxmox. No cambia la configuración de red.
-# (solo carga el driver, reescanea PCI y levanta interfaces sin enlace)
+# m4c-ne nic-check - checks if a PCIe network card is detected and has link
+# Run as root on the Proxmox HOST. Does not change network configuration.
+# (only loads the driver, rescans PCI, and brings up interfaces without link)
 # ==============================================================================
 set -uo pipefail
 
@@ -29,50 +29,50 @@ warn() { echo "${C_YELLOW}[WARN]${C_RESET} $1"; }
 fail() { echo "${C_RED}[FAIL]${C_RESET} $1"; }
 
 banner "nic-check · proxmox host" "PCI $PCI_ID / $DRIVER"
-[[ "$EUID" -eq 0 ]] || { fail "Ejecuta como root."; exit 1; }
+[[ "$EUID" -eq 0 ]] || { fail "Run as root."; exit 1; }
 
 # 1. Driver
-if modprobe "$DRIVER" 2>/dev/null; then ok "Driver $DRIVER cargado."
-else fail "No se pudo cargar $DRIVER."; fi
+if modprobe "$DRIVER" 2>/dev/null; then ok "Driver $DRIVER loaded."
+else fail "Could not load $DRIVER."; fi
 
-# 2. Bus PCI
+# 2. PCI Bus
 echo 1 > /sys/bus/pci/rescan; sleep 3
 devs="$(lspci -D -d "$PCI_ID" | awk '{print $1}')"
 if [[ -z "$devs" ]]; then
-  fail "La tarjeta NO aparece en el bus PCI: no es un problema de driver."
-  echo "  Controladores de red detectados:"
+  fail "The card does NOT appear on the PCI bus: this is not a driver issue."
+  echo "  Detected network controllers:"
   lspci -nn | grep -iE "ethernet|network" | sed 's/^/    /'
-  echo "  Revisa: reasentarla en la ranura x16, BIOS, y probarla en otra PC."
+  echo "  Check: reseating it in the x16 slot, BIOS settings, and testing it on another PC."
   exit 1
 fi
-ok "Tarjeta detectada en: $(echo $devs)"
+ok "Card detected at: $(echo $devs)"
 
-# 3. Puertos
+# 3. Ports
 good=0
 for dev in $devs; do
-  echo; echo "${C_BOLD}Puerto PCI $dev${C_RESET}"
+  echo; echo "${C_BOLD}PCI Port $dev${C_RESET}"
   lspci -s "$dev" -vv | grep -E "LnkSta:|Kernel driver" | sed 's/^[[:space:]]*/    /'
   ifaces="$(ls "/sys/bus/pci/devices/$dev/net" 2>/dev/null)"
   if [[ -z "$ifaces" ]]; then
-    fail "Sin interfaz de red (mira los errores del driver abajo)."; continue
+    fail "No network interface (check driver errors below)."; continue
   fi
   for i in $ifaces; do
     ip link set "$i" up 2>/dev/null; sleep 5
     if [[ "$(cat "/sys/class/net/$i/carrier" 2>/dev/null)" == "1" ]]; then
-      ok "$i con enlace a $(cat "/sys/class/net/$i/speed") Mb/s"; good=$((good+1))
+      ok "$i linked at $(cat "/sys/class/net/$i/speed") Mb/s"; good=$((good+1))
     else
-      warn "$i sin enlace (cable, transceptor o equipo apagado)."
+      warn "$i no link (cable, transceiver, or remote device powered off)."
     fi
     echo "    MAC: $(cat "/sys/class/net/$i/address")"
   done
 done
 
-# 4. Mensajes del kernel
-echo; echo "${C_BOLD}Últimos mensajes de $DRIVER${C_RESET}"
+# 4. Kernel messages
+echo; echo "${C_BOLD}Latest $DRIVER messages${C_RESET}"
 dmesg | grep -iE "$DRIVER|sfp" | tail -15
 if dmesg | grep -qi "unsupported SFP"; then
-  warn "Transceptor rechazado: usa la opción allow_unsupported_sfp=1 de $DRIVER."
+  warn "Transceiver rejected: use the allow_unsupported_sfp=1 option for $DRIVER."
 fi
 
-echo; echo "Puertos con enlace: $good"
+echo; echo "Ports with link: $good"
 (( good > 0 ))
