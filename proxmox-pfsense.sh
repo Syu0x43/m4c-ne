@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# m4c-ne pf-forge - pfSense en Proxmox solo como VPN y firewall de laboratorio
-# WAN=vmbr0 (tu red actual, no se modifica)  LAB=vmbr2
-# Ejecutar en el HOST Proxmox.
+# m4c-ne pf-forge - pfSense in Proxmox as VPN & firewall for a pentesting lalb
+# WAN=vmbr0 LAB=vmbr2
+# Execute in Proxmox Host node.
 # ==============================================================================
 set -euo pipefail
 
@@ -33,15 +33,15 @@ confirm() { local a=""; read -rp "$1 [y/N] " a || true; [[ "$a" == [yY] ]]; }
 
 usage() {
   cat <<USAGE
-Paso 1 (crear):
-  $0 --iso ARCHIVO.iso[.gz] --lab-nic IFAZ [--vmid N] [--storage S]
-Paso 2 (conectar el laboratorio, ya sin reglas allow):
+ 1.- (Create):
+  $0 --iso <<FilePath>>.iso[.gz] --lab-nic IFAZ [--vmid N] [--storage S]
+Paso 2 (Connect the lab after pfsense configuration):
   $0 --connect-lab --vmid N
 USAGE
 }
 
 list_nics() {
-  echo "Interfaces físicas (nombre, MAC, cable, puente):"
+  echo "Interfaces (name, MAC, cable, bridge):"
   local d m
   for d in /sys/class/net/*; do
     [[ -e "$d/device" ]] || continue
@@ -58,37 +58,38 @@ while [[ $# -gt 0 ]]; do
     --storage) STORAGE="$2"; shift 2 ;;
     --connect-lab) CONNECT=1; shift ;;
     -h|--help) usage; list_nics; exit 0 ;;
-    *) usage; die "Opción desconocida: $1" ;;
+    *) usage; die "Unknown Option : $1" ;;
   esac
 done
 
 banner "pf-forge · proxmox host" "pfSense VM creator"
-[[ "$EUID" -eq 0 ]] || die "Ejecuta como root."
-command -v qm >/dev/null || die "No existe 'qm'. Ejecuta en el host Proxmox."
+[[ "$EUID" -eq 0 ]] || die "Exec as root."
+command -v qm >/dev/null || die "Not 'qm' known. Execute in proxmox/host."
 
 connect_lab() {
-  [[ -n "$VMID" ]] || die "Falta --vmid."
+  [[ -n "$VMID" ]] || die "Missing --vmid."
   local net1
   net1="$(qm config "$VMID" | sed -n 's/^net1: //p')"
-  [[ "$net1" == *"link_down=1"* ]] || die "El lab de la VM $VMID ya está conectado o no existe."
-  confirm "¿Ya borraste las reglas allow de la interfaz LAB y desactivaste anti-lockout?" || die "Cancelado."
+  [[ "$net1" == *"link_down=1"* ]] || die "VM $VMID lab is already connected or does not exist"
+  confirm "Have you already deleted the allow rules on the LAB interface and disabled anti-lockout?" || die "Canceled."
   qm set "$VMID" --net1 "${net1/,link_down=1/}"
-  log "Laboratorio conectado."
+  log "Lab connected"
 }
 
-check_nic() {  # $1 = nic, $2 = puente destino
-  [[ -e "/sys/class/net/$1/device" ]] || { list_nics; die "'$1' no es una interfaz física."; }
+check_nic() {  # $1 = nic, $2 = Destination bridge
+  [[ -e "/sys/class/net/$1/device" ]] || { list_nics; die "'$1' is not a physical interface."; }
   if [[ -e "/sys/class/net/$1/master" ]]; then
     local m; m="$(basename "$(readlink -f "/sys/class/net/$1/master")")"
-    [[ "$m" == "$2" ]] || die "$1 ya pertenece a $m."
+    [[ "$m" == "$2" ]] || die "$1 already belongs to $m."
   elif [[ -e "/sys/class/net/$2" ]]; then
-    die "$2 ya existe pero no usa $1. Revísalo a mano."
+    die "$2 already exists but does not use $1. Check it manually."
   fi
 }
 
-add_bridge() {  # $1 = puente, $2 = nic
+
+add_bridge() {  # $1 = bridge, $2 = nic
   [[ -e "/sys/class/net/$1" ]] && { log "$1 ya existe."; return 0; }
-  # Sin IPv4 ni IPv6: el host Proxmox no debe ser alcanzable desde el LAB
+  # Not IPv4 nor IPv6:  Proxmox host shall not be reachable from LAB
   cat >> /etc/network/interfaces <<EOF
 
 auto $1
@@ -101,23 +102,23 @@ EOF
 }
 
 create() {
-  [[ -f "$ISO" ]] || { usage; die "Falta --iso (descarga el Netgate Installer AMD64 ISO)."; }
-  [[ -n "$LAB_NIC" ]] || { list_nics; die "Falta --lab-nic."; }
-  [[ ! -e /etc/network/interfaces.new ]] || die "Hay cambios de red pendientes en la GUI. Aplícalos o reviértelos."
+  [[ -f "$ISO" ]] || { usage; die "Missing --iso (download the Netgate Installer AMD64 ISO)."; }
+  [[ -n "$LAB_NIC" ]] || { list_nics; die "Missing --lab-nic."; }
+  [[ ! -e /etc/network/interfaces.new ]] || die "There are pending network changes in the GUI. Apply or revert them."
   check_nic "$LAB_NIC" "$LAB_BR"
   [[ -n "$VMID" ]] || VMID="$(pvesh get /cluster/nextid)"
-  qm status "$VMID" >/dev/null 2>&1 && die "La VM $VMID ya existe."
+  qm status "$VMID" >/dev/null 2>&1 && die "VM $VMID already exists."
 
-  echo "  VM $VMID: $CORES vCPU, $RAM MB, $DISK GB en $STORAGE"
-  echo "  WAN=$WAN_BR  LAB=$LAB_BR($LAB_NIC, desconectado)"
-  confirm "¿Continuar?" || die "Cancelado."
+  echo "  VM $VMID: $CORES vCPU, $RAM MB, $DISK GB on $STORAGE"
+  echo "  WAN=$WAN_BR  LAB=$LAB_BR($LAB_NIC, disconnected)"
+  confirm "Continue?" || die "Canceled."
 
   local backup="/etc/network/interfaces.bak.$(date +%F-%H%M%S)"
   cp /etc/network/interfaces "$backup"
   add_bridge "$LAB_BR" "$LAB_NIC"
   if ! ifreload -a; then
     cp "$backup" /etc/network/interfaces; ifreload -a
-    die "Falló la red; restauré $backup."
+    die "Network failed; restoring $backup."
   fi
 
   mkdir -p "$ISO_DIR"
@@ -136,13 +137,14 @@ create() {
     --onboot 1 --startup order=1
   qm start "$VMID"
 
-  log "VM $VMID iniciada. Abre su consola en la GUI de Proxmox."
+  log "VM $VMID started. Open its console in the Proxmox GUI."
   cat <<NEXT
-  1. Instala pfSense CE: WAN=vtnet0 (DHCP), LAN=vtnet1 (será el LAB).
-  2. En la consola: LAN = 10.0.66.1/24 con DHCP .100-.150
-  3. En la GUI: permite administrar desde WAN, borra las reglas allow de LAN.
-  4. Ejecuta: $0 --connect-lab --vmid $VMID
+  1. Install pfSense CE: WAN=vtnet0 (DHCP), LAN=vtnet1 (will be the LAB).
+  2. In the console: LAN = 10.0.66.1/24 with DHCP .100-.150
+  3. In the GUI: allow management from WAN, delete the LAN allow rules.
+  4. Run: $0 --connect-lab --vmid $VMID
 NEXT
 }
+
 
 if (( CONNECT )); then connect_lab; else create; fi
